@@ -47,6 +47,8 @@ type PcbTraceRoutePoint = {
   x?: number
   y?: number
   layer?: string
+  from_layer?: string
+  to_layer?: string
   start_pcb_port_id?: string
   end_pcb_port_id?: string
 }
@@ -869,6 +871,29 @@ function dedupePcbTraces(pcbTraces: PcbTrace[]) {
   return deduped
 }
 
+function resolvePcbTracePointLayer(
+  point: PcbTraceRoutePoint,
+  pcbTrace: PcbTrace,
+): string {
+  if (point.route_type === "via") {
+    if (typeof point.to_layer === "string" && point.to_layer.length > 0) {
+      return point.to_layer
+    }
+    if (typeof point.layer === "string" && point.layer.length > 0) {
+      return point.layer
+    }
+    if (typeof point.from_layer === "string" && point.from_layer.length > 0) {
+      return point.from_layer
+    }
+  } else if (typeof point.layer === "string" && point.layer.length > 0) {
+    return point.layer
+  }
+
+  return typeof pcbTrace.layer === "string" && pcbTrace.layer.length > 0
+    ? pcbTrace.layer
+    : "top"
+}
+
 function normalizePcbTraceRoute(pcbTrace: PcbTrace) {
   if (!Array.isArray(pcbTrace.route)) {
     return []
@@ -881,12 +906,7 @@ function normalizePcbTraceRoute(pcbTrace: PcbTrace) {
     )
     .map((point) => ({
       ...point,
-      layer:
-        typeof point.layer === "string" && point.layer.length > 0
-          ? point.layer
-          : typeof pcbTrace.layer === "string" && pcbTrace.layer.length > 0
-            ? pcbTrace.layer
-            : "top",
+      layer: resolvePcbTracePointLayer(point, pcbTrace),
     }))
 }
 
@@ -895,15 +915,25 @@ function convertPcbTraceRouteToPath(
     PcbTraceRoutePoint & { x: number; y: number; layer: string }
   >,
 ) {
-  const deduped = routePoints.filter((point, index) => {
-    const previous = routePoints[index - 1]
-    return (
-      !previous ||
-      previous.x !== point.x ||
-      previous.y !== point.y ||
-      previous.layer !== point.layer
-    )
-  })
+  const deduped: Array<
+    PcbTraceRoutePoint & { x: number; y: number; layer: string }
+  > = []
+
+  for (const point of routePoints) {
+    const previous = deduped[deduped.length - 1]
+    if (
+      previous &&
+      previous.x === point.x &&
+      previous.y === point.y &&
+      previous.layer === point.layer
+    ) {
+      if (point.route_type === "via" && previous.route_type !== "via") {
+        deduped[deduped.length - 1] = point
+      }
+      continue
+    }
+    deduped.push(point)
+  }
 
   return deduped.map((point, index) => ({
     x: point.x,
