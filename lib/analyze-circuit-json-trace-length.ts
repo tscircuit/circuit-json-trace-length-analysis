@@ -11,6 +11,7 @@ type SourceComponent = {
 
 type SourcePort = {
   type: "source_port"
+  subcircuit_id?: string
   source_port_id: string
   source_component_id: string
   name?: string
@@ -20,12 +21,14 @@ type SourcePort = {
 
 type SourceNet = {
   type: "source_net"
+  subcircuit_id?: string
   source_net_id: string
   name?: string
 }
 
 type SourceTrace = {
   type: "source_trace"
+  subcircuit_id?: string
   source_trace_id: string
   connected_source_port_ids?: string[]
   connected_source_net_ids?: string[]
@@ -33,9 +36,12 @@ type SourceTrace = {
   max_length?: number | null
 }
 
+type PcbPortId = string
+
 type PcbPort = {
   type: "pcb_port"
-  pcb_port_id: string
+  subcircuit_id?: string
+  pcb_port_id: PcbPortId
   source_port_id: string
   x?: number
   y?: number
@@ -47,12 +53,13 @@ type PcbTraceRoutePoint = {
   x?: number
   y?: number
   layer?: string
-  start_pcb_port_id?: string
-  end_pcb_port_id?: string
+  start_pcb_port_id?: PcbPortId
+  end_pcb_port_id?: PcbPortId
 }
 
 type PcbTrace = {
   type: "pcb_trace"
+  subcircuit_id?: string
   pcb_trace_id: string
   source_trace_id?: string
   connection_name?: string
@@ -264,6 +271,7 @@ class CircuitJsonIndex {
   readonly portsByComponentId = new Map<string, SourcePort[]>()
   readonly netsById = new Map<string, SourceNet>()
   readonly netsByName = new Map<string, SourceNet[]>()
+  private readonly pcbPortsById = new Map<PcbPortId, PcbPort | null>()
   readonly pcbPortsBySourcePortId = new Map<string, PcbPort[]>()
   readonly pcbTracesBySourceTraceId = new Map<string, PcbTrace[]>()
   readonly pcbTracesByConnectionName = new Map<string, PcbTrace[]>()
@@ -340,11 +348,15 @@ class CircuitJsonIndex {
     return `${componentName}.${portName}`
   }
 
-  getPcbPathPoints(sourceTraceId: string) {
-    const candidates = dedupePcbTraces([
+  private getPcbTracesForSourceTrace(sourceTraceId: string) {
+    return dedupePcbTraces([
       ...(this.pcbTracesBySourceTraceId.get(sourceTraceId) ?? []),
       ...(this.pcbTracesByConnectionName.get(sourceTraceId) ?? []),
     ])
+  }
+
+  getPcbPathPoints(sourceTraceId: string) {
+    const candidates = this.getPcbTracesForSourceTrace(sourceTraceId)
     const pcbTraceIds = new Set(candidates.map((trace) => trace.pcb_trace_id))
 
     if (candidates.length === 0 || pcbTraceIds.size > 1) {
@@ -356,6 +368,65 @@ class CircuitJsonIndex {
     )
 
     return convertPcbTraceRouteToPath(routePoints)
+  }
+
+  // Core can assign a net ID to a route spanning two pin-to-net traces.
+  // Only replace the hub estimates when one path covers the entire net.
+  getNetOwnedRoute(sourceNetId: string) {
+    const candidates = this.pcbTracesBySourceTraceId.get(sourceNetId)
+    if (candidates?.length !== 1 || this.tracesById.has(sourceNetId)) return
+
+    const net = this.netsById.get(sourceNetId)
+    const pcbTrace = candidates[0]
+    if (!net || !pcbTrace || !Array.isArray(pcbTrace.route)) return
+
+    const traces = this.tracesByNetId.get(sourceNetId) ?? []
+    const sourcePortIds = traces.flatMap(
+      (trace) => trace.connected_source_port_ids ?? [],
+    )
+    if (sourcePortIds.length !== 2) return
+    for (const trace of traces) {
+      if (trace.connected_source_net_ids?.length !== 1) return
+      if (this.getPcbTracesForSourceTrace(trace.source_trace_id).length) return
+    }
+
+    const { route } = pcbTrace
+    const from = this.getNetEndpoint(route[0]?.start_pcb_port_id, traces)
+    const to = this.getNetEndpoint(route.at(-1)?.end_pcb_port_id, traces)
+    if (!from || !to || from.port.source_port_id === to.port.source_port_id) {
+      return
+    }
+
+    const subcircuits = new Set(
+      [net, ...traces, pcbTrace, from.port, from.pcbPort, to.port, to.pcbPort]
+        .map((item) => item.subcircuit_id)
+        .filter((id) => id !== undefined),
+    )
+    if (subcircuits.size > 1) return
+
+    // Never bridge over a point the path converter cannot represent.
+    const normalized = normalizePcbTraceRoute(pcbTrace)
+    if (normalized.length !== route.length) return
+    const points = convertPcbTraceRouteToPath(normalized)
+    if (points.length < 2) return
+
+    return { net, from, to, points }
+  }
+
+  private getNetEndpoint(
+    pcb_port_id: PcbPortId | undefined,
+    traces: SourceTrace[],
+  ) {
+    if (!pcb_port_id) return
+    const pcbPort = this.pcbPortsById.get(pcb_port_id)
+    if (!pcbPort) return
+    const { source_port_id } = pcbPort
+    if (this.pcbPortsBySourcePortId.get(source_port_id)?.length !== 1) return
+    const port = this.portsById.get(source_port_id)
+    const trace = traces.find((trace) =>
+      trace.connected_source_port_ids?.includes(source_port_id),
+    )
+    if (port && trace) return { port, pcbPort, trace }
   }
 
   getConnectedPinsForNet(sourceNetId: string) {
@@ -410,6 +481,12 @@ class CircuitJsonIndex {
   }
 
   private addPcbPort(pcbPort: PcbPort) {
+    // A reused ID cannot identify a unique endpoint, regardless of input order.
+    const { pcb_port_id } = pcbPort
+    this.pcbPortsById.set(
+      pcb_port_id,
+      this.pcbPortsById.has(pcb_port_id) ? null : pcbPort,
+    )
     this.addLookup(this.pcbPortsBySourcePortId, pcbPort.source_port_id, pcbPort)
   }
 
@@ -620,26 +697,29 @@ function collectPinTraces(
   index: CircuitJsonIndex,
   target: Extract<ResolvedTarget, { kind: "pin" }>,
 ) {
-  const traces = index.tracesByPortId.get(target.port.source_port_id) ?? []
+  const focusSourcePortId = target.port.source_port_id
+  const traces = index.tracesByPortId.get(focusSourcePortId) ?? []
 
   return traces
     .flatMap((trace) => {
       const netIds = trace.connected_source_net_ids ?? []
 
       if (netIds.length > 0) {
-        return netIds.map((sourceNetId) =>
-          createNetTraceModel(index, {
-            trace,
-            sourceNetId,
-            focusSourcePortId: target.port.source_port_id,
-          }),
+        return netIds.map(
+          (sourceNetId) =>
+            getNetOwnedTraceModel({ index, sourceNetId, focusSourcePortId }) ??
+            createNetTraceModel(index, {
+              trace,
+              sourceNetId,
+              focusSourcePortId,
+            }),
         )
       }
 
       return [
         createDirectTraceModel(index, {
           trace,
-          focusSourcePortId: target.port.source_port_id,
+          focusSourcePortId,
         }),
       ]
     })
@@ -651,6 +731,12 @@ function collectNetTraces(
   index: CircuitJsonIndex,
   target: Extract<ResolvedTarget, { kind: "net" }>,
 ) {
+  const routed = getNetOwnedTraceModel({
+    index,
+    sourceNetId: target.net.source_net_id,
+  })
+  if (routed) return [new Trace(routed)]
+
   const traces = index.tracesByNetId.get(target.net.source_net_id) ?? []
 
   return traces
@@ -733,6 +819,50 @@ function createDirectTraceModel(
     straightLineDistanceMm,
     sourceTraceId: args.trace.source_trace_id,
     displayName: args.trace.display_name ?? null,
+  }
+}
+
+function getNetOwnedTraceModel({
+  index,
+  sourceNetId,
+  focusSourcePortId,
+}: {
+  index: CircuitJsonIndex
+  sourceNetId: string
+  focusSourcePortId?: string
+}): TraceModel | undefined {
+  const route = index.getNetOwnedRoute(sourceNetId)
+  if (!route) return
+
+  // Pin queries retain their own source trace. For a net query use the
+  // route's starting pin and the tightest length limit along the path.
+  const { net, from, to, points } = route
+  const reverse = focusSourcePortId === to.port.source_port_id
+  const [start, end] = reverse ? [to, from] : [from, to]
+  const { trace } = start
+  const limits = (focusSourcePortId ? [trace] : [from.trace, to.trace]).flatMap(
+    ({ max_length }) => (typeof max_length === "number" ? [max_length] : []),
+  )
+  const startPin = index.toConnectedPin(start.port.source_port_id)
+  const endPin = index.toConnectedPin(end.port.source_port_id)
+  const pins = [startPin, endPin]
+  return {
+    id: `${trace.source_trace_id}:${start.port.source_port_id}`,
+    label: `${startPin.ref} -> ${endPin.ref}`,
+    connectionType: "via net",
+    connectionTarget: `net.${net.name ?? sourceNetId}`,
+    connectionTargetPosition: null,
+    connectedPins: pins,
+    pinPositions: pins,
+    requirements: { maxLengthMm: limits.length ? Math.min(...limits) : null },
+    points: reverse ? points.toReversed() : points,
+    lengthMm: measurePathLength(points),
+    straightLineDistanceMm: distanceBetween(
+      requirePortPosition(index, start.port.source_port_id),
+      requirePortPosition(index, end.port.source_port_id),
+    ),
+    sourceTraceId: trace.source_trace_id,
+    displayName: trace.display_name ?? null,
   }
 }
 
